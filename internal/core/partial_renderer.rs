@@ -226,6 +226,18 @@ fn with_window<R>(window: WindowId, f: impl FnOnce(&TrackedWindow) -> R) -> Opti
     WINDOWS.with(|windows| windows.borrow().get(window as usize).map(f))
 }
 
+/// Applies `change` to the windows that `tracker_window` stands for, and asks them for a redraw.
+fn notify_windows(tracker_window: WindowId, change: impl Fn(&TrackedWindow)) {
+    if tracker_window < SHARED_WINDOW {
+        notify_window(tracker_window, change);
+    } else {
+        let end = WINDOWS.with(|windows| windows.borrow().capacity() as WindowId);
+        for window in SHARED_WINDOW..end {
+            notify_window(window, &change);
+        }
+    }
+}
+
 /// Applies `change` to the window, then asks for a redraw unless a frame is being built.
 /// The redraw is requested after the lookup, because it may create or drop windows.
 fn notify_window(window: WindowId, change: impl FnOnce(&TrackedWindow)) {
@@ -260,8 +272,12 @@ impl Drop for FrameGuard {
 
 /// Which window, and which cache entry of it, a tracker reports.
 /// It takes 3 bytes, which fit in the padding of a tracker.
-/// The window id is the key of its [`TrackedWindow`] in [`WINDOWS`].
+/// The window id is the key of its [`TrackedWindow`] in [`WINDOWS`], up to [`SHARED_WINDOW`].
 type CacheKey = SplitPrecisionNumberPair<3>;
+
+/// The window id that stands for itself and all the larger ones in a [`CacheKey`],
+/// because these don't fit. A change in one of these windows makes them all walk all items.
+const SHARED_WINDOW: WindowId = CacheKey::MAX_LEFT;
 
 /// Puts the item of a cache entry on the changed list when its tracker goes dirty.
 /// The largest entry index of a window stands for all entries that don't fit,
@@ -271,7 +287,7 @@ struct ChangeHandler(CacheKey);
 impl PropertyDirtyHandler for ChangeHandler {
     fn notify(self: Pin<&Self>) {
         let (window, index) = self.0.split();
-        notify_window(window, |window_state| {
+        notify_windows(window, |window_state| {
             if index == max_index(window) {
                 window_state.needs_full_walk.set(true);
             } else {
@@ -288,7 +304,7 @@ struct StructureHandler(CacheKey);
 
 impl PropertyDirtyHandler for StructureHandler {
     fn notify(self: Pin<&Self>) {
-        notify_window(self.0.left(), |window| window.needs_full_walk.set(true));
+        notify_windows(self.0.left(), |window| window.needs_full_walk.set(true));
     }
 }
 
@@ -305,7 +321,7 @@ const _: () = assert!(
 /// The cache entry index that stands for all the entries of `window` that don't fit in a
 /// [`CacheKey`]. These entries never get on the changed list.
 fn max_index(window: WindowId) -> u32 {
-    CacheKey::max_right(window).expect("checked when the window is created")
+    CacheKey::max_right(window.min(SHARED_WINDOW)).expect("the shared window fits")
 }
 
 /// A tracker that reports the cache entry `index` of `window`.
@@ -316,8 +332,8 @@ fn new_change_tracker(window: WindowId, index: usize) -> Pin<Box<ChangeTracker>>
         _ => {
             crate::thread_local! { static WARNED: Cell<bool> = const { Cell::new(false) } }
             if !WARNED.with(|warned| warned.replace(true)) {
-                const MESSAGE: &str = "Slint: more items than the partial renderer can track \
-                    one by one, a change to one of them makes the next frame walk all items";
+                const MESSAGE: &str = "Slint: more windows or items than the partial renderer can \
+                    track one by one, a change to one of them makes the next frame walk all items";
                 // Core has no warning level without the `log` crate.
                 #[cfg(feature = "log")]
                 log::warn!("{MESSAGE}");
@@ -327,12 +343,14 @@ fn new_change_tracker(window: WindowId, index: usize) -> Pin<Box<ChangeTracker>>
             max_index
         }
     };
-    let key = CacheKey::new(window, index).expect("the index is at most the maximum");
+    let key =
+        CacheKey::new(window.min(SHARED_WINDOW), index).expect("the index is at most the maximum");
     Box::pin(ChangeTracker::new_with_dirty_handler(ChangeHandler(key)))
 }
 
 fn new_structure_tracker(window: WindowId) -> Pin<Box<StructureTracker>> {
-    let key = CacheKey::new(window, 0).expect("every window has an entry index 0");
+    let key =
+        CacheKey::new(window.min(SHARED_WINDOW), 0).expect("every window has an entry index 0");
     Box::pin(StructureTracker::new_with_dirty_handler(StructureHandler(key)))
 }
 
@@ -373,12 +391,7 @@ impl Default for PartialRendererCache {
             generation: 1,
             window: WINDOWS.with(|windows| {
                 let mut windows = windows.borrow_mut();
-                let window = WindowId::try_from(windows.vacant_key())
-                    .ok()
-                    .filter(|&window| CacheKey::max_right(window).is_some())
-                    .expect("too many partial renderers");
-                windows.insert(TrackedWindow::default());
-                window
+                windows.insert(TrackedWindow::default()) as WindowId
             }),
             tree_screen_rects: Default::default(),
         }
@@ -1577,6 +1590,22 @@ fn tracker_of_an_entry_that_does_not_fit_requests_a_full_walk() {
     );
     assert_eq!(changed_by_tracker_for_entry(max_index), (alloc::vec![], true));
     assert_eq!(changed_by_tracker_for_entry(usize::MAX), (alloc::vec![], true));
+}
+
+#[test]
+/// A tracker can't tell the windows from `SHARED_WINDOW` on apart, so it reports all of them.
+fn trackers_of_windows_that_do_not_fit_request_a_full_walk() {
+    use crate::properties::Property;
+    let caches: alloc::vec::Vec<_> =
+        (0..SHARED_WINDOW + 3).map(|_| PartialRendererCache::default()).collect();
+    let property = Box::pin(Property::new(0));
+    let tracker = new_change_tracker(caches.last().unwrap().window, 0);
+    tracker.as_ref().evaluate_as_dependency_root(|| property.as_ref().get());
+    property.as_ref().set(1);
+    for cache in &caches {
+        let needs_full_walk = with_window(cache.window, |window| window.needs_full_walk.get());
+        assert_eq!(needs_full_walk, Some(cache.window >= SHARED_WINDOW));
+    }
 }
 
 #[test]

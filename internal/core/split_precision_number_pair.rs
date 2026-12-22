@@ -17,6 +17,9 @@ impl<const BYTES: usize> SplitPrecisionNumberPair<BYTES> {
         core::mem::size_of::<Self>() as u32 * u8::BITS
     };
 
+    /// The largest `left`. Only a `right` of 0 fits next to it.
+    pub const MAX_LEFT: u32 = Self::BITS - 1;
+
     /// The largest `right` that fits next to `left`, or `None` if `left` doesn't fit.
     pub const fn max_right(left: u32) -> Option<u32> {
         match (Self::BITS - 1).checked_sub(left) {
@@ -100,6 +103,7 @@ mod tests {
         assert!(Pair::new(1, 1 << 22).is_none());
         assert!(Pair::new(24, 0).is_none());
         assert_eq!(Pair::max_right(0), Some((1 << 23) - 1));
+        assert_eq!(Pair::MAX_LEFT, 23);
         assert_eq!(Pair::max_right(23), Some(0));
         assert_eq!(Pair::max_right(24), None);
     }

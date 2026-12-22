@@ -1655,3 +1655,9 @@ fn do_test_move_with_other_windows(other_windows: usize) {
 fn many_windows() {
     do_test_move_with_other_windows(20);
 }
+
+#[test]
+/// There can be more windows than the trackers can tell apart.
+fn more_windows_than_tracker_ids() {
+    do_test_move_with_other_windows(30);
+}
