@@ -1490,6 +1490,12 @@ impl PartialRenderingState {
         let mut cache = self.partial_cache.borrow_mut();
 
         let tree_key = vtable::VRef::as_ptr(component).as_ptr() as usize;
+        let last_walk = self.last_full_walk.borrow();
+        if last_walk.as_ref().is_some_and(|w| w.components.iter().any(|(key, _)| *key == tree_key))
+        {
+            // A new component can get the same address, and would then look like this one.
+            with_window(cache.window, |window| window.needs_full_walk.set(true));
+        }
         if let Some(rect) = cache.tree_screen_rects.remove(&tree_key) {
             self.force_dirty.borrow_mut().add_rect(rect);
         }
