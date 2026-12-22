@@ -37,7 +37,6 @@ use crate::window::WindowAdapter;
 use alloc::boxed::Box;
 use alloc::rc::{Rc, Weak};
 use core::cell::{Cell, RefCell};
-use core::ops::ControlFlow;
 use core::pin::Pin;
 
 /// This structure must be present in items that are Rendered and contains information.
@@ -310,6 +309,27 @@ impl PropertyDirtyHandler for StructureHandler {
 
 type ChangeTracker = PropertyTracker<false, ChangeHandler>;
 type StructureTracker = PropertyTracker<false, StructureHandler>;
+
+/// Visits the descendants of `item`, which the walk over all items skips.
+/// This updates their `sibling_index`.
+/// It also registers the `for` and `if` below as dependencies,
+/// so skipping them doesn't hide a change of the structure.
+fn visit_skipped_descendants(cache: &mut PartialRendererCache, item: &ItemRc) {
+    crate::item_tree::visit_items(
+        item.item_tree(),
+        crate::item_tree::TraversalOrder::BackToFront,
+        |_, descendant, _, next_sibling_index: &Cell<u16>| {
+            if let Some(entry) = descendant.cached_rendering_data_offset().get_entry(cache) {
+                let sibling_index = next_sibling_index.get();
+                *entry.data.sibling_index() = sibling_index;
+                next_sibling_index.set(sibling_index.saturating_add(1));
+            }
+            ItemVisitorResult::Continue(Cell::new(0))
+        },
+        Cell::new(0),
+        Some(item.index()),
+    );
+}
 
 // The key fits in the padding of a tracker, so that the handlers don't make it any bigger.
 const _: () = assert!(
@@ -891,10 +911,7 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
                                 &new_state.clipped,
                             );
                             if new_state.clipped.is_empty() {
-                                // Visiting registers the `for` and `if` below as dependencies,
-                                // so skipping the children doesn't hide a change of the structure.
-                                item_rc
-                                    .visit_descendants(false, |_| ControlFlow::<()>::Continue(()));
+                                visit_skipped_descendants(&mut cache, &item_rc);
                                 return ItemVisitorResult::SkipChildren;
                             }
                             ItemVisitorResult::Continue(new_state)
@@ -922,7 +939,7 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
 
                         self.dirty_region.add_rect(new_screen_rect);
                         if new_state.clipped.is_empty() {
-                            item_rc.visit_descendants(false, |_| ControlFlow::<()>::Continue(()));
+                            visit_skipped_descendants(&mut cache, &item_rc);
                             ItemVisitorResult::SkipChildren
                         } else {
                             ItemVisitorResult::Continue(new_state)
