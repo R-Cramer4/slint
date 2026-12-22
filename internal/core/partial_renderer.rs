@@ -1405,6 +1405,11 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
                     }
                 }
             }
+            #[cfg(feature = "experimental")]
+            let reveals_uncached = scrolled.is_some() && new_geom.subtree_has_uncached() && {
+                let transform = new_geom.transform().then(&transform);
+                !self.mark_descendants(&item_rc, &transform, &transform, &clip)
+            };
             let mut cache = self.cache.borrow_mut();
             if let Some(entry) = rendering_data.get_entry(&mut cache) {
                 if rendering_dirty {
@@ -1422,6 +1427,11 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
                 self.dirty_region = dirty_before;
                 add_outside(&mut self.dirty_region, screen, clip);
                 add_exposed(&mut self.dirty_region, clip, delta);
+                // The walk over all items adds what it finds to the region,
+                // and sees the content at its new position.
+                if reveals_uncached {
+                    return false;
+                }
             }
         }
         true

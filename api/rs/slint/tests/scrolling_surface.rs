@@ -157,3 +157,68 @@ fn scrolled_frames_match_a_full_redraw() {
         }
     }
 }
+
+slint::slint! {
+    #[edition = "1.20"]
+    export component ClippedRowsUi inherits Window {
+        in property <length> scroll;
+        in property <int> active;
+        background: #202020;
+        Flickable {
+            content-y: root.scroll;
+            content-height: 400px;
+            for i in 20: Rectangle {
+                y: i * 20px;
+                height: 18px;
+                background: Colors.red.mix(Colors.blue, i / 20);
+                Rectangle {
+                    x: 2px;
+                    y: 2px;
+                    width: 20px;
+                    height: 8px;
+                    clip: true;
+                    Rectangle { background: i == root.active ? Colors.yellow : Colors.green; }
+                }
+            }
+        }
+    }
+}
+
+/// The clips of the rows that are offscreen at first hide their children from the partial renderer.
+/// A child that a scroll reveals is drawn again when it changes.
+#[test]
+fn child_of_a_clip_changes_after_a_scroll_reveals_it() {
+    let scrolling_window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    let reference_window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let windows = [&scrolling_window, &reference_window];
+    WINDOWS.with(|w| *w.borrow_mut() = windows.iter().rev().map(|w| (*w).clone()).collect());
+    slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+    let uis = [(); 2].map(|_| ClippedRowsUi::new().unwrap());
+    for window in windows {
+        window.set_size(slint::PhysicalSize::new(WIDTH as u32, HEIGHT as u32));
+    }
+
+    let mut ring = Ring::new();
+    let mut reference_pixels = vec![Rgb8Pixel::default(); WIDTH * HEIGHT];
+    for (scroll, active) in [(0., 0), (-20., 0), (-20., 3), (-30., 3), (-30., 2)] {
+        for ui in &uis {
+            ui.set_scroll(scroll);
+            ui.set_active(active);
+        }
+        let first_line = ring.first_line;
+        scrolling_window.draw_if_needed(|renderer| {
+            renderer.render_into_buffer(&mut ring, true);
+        });
+        reference_window.draw_if_needed(|renderer| {
+            renderer.render(&mut reference_pixels, WIDTH);
+        });
+        if scroll == -20. && active == 0 {
+            assert_ne!(ring.first_line, first_line, "the window didn't scroll");
+        }
+        assert_lines_match(
+            &mut ring,
+            &reference_pixels,
+            &format!("scroll {scroll}, active {active}"),
+        );
+    }
+}
