@@ -37,7 +37,6 @@ use crate::window::WindowAdapter;
 use alloc::boxed::Box;
 use alloc::rc::{Rc, Weak};
 use core::cell::{Cell, RefCell};
-use core::ops::ControlFlow;
 use core::pin::Pin;
 
 /// This structure must be present in items that are Rendered and contains information.
@@ -271,6 +270,18 @@ fn with_window<R>(window: WindowId, f: impl FnOnce(&TrackedWindow) -> R) -> Opti
     WINDOWS.with(|windows| windows.borrow().get(window as usize).map(f))
 }
 
+/// Applies `change` to the windows that `tracker_window` stands for, and asks them for a redraw.
+fn notify_windows(tracker_window: WindowId, change: impl Fn(&TrackedWindow)) {
+    if tracker_window < SHARED_WINDOW {
+        notify_window(tracker_window, change);
+    } else {
+        let end = WINDOWS.with(|windows| windows.borrow().capacity() as WindowId);
+        for window in SHARED_WINDOW..end {
+            notify_window(window, &change);
+        }
+    }
+}
+
 /// Applies `change` to the window, then asks for a redraw unless a frame is being built.
 /// The redraw is requested after the lookup, because it may create or drop windows.
 fn notify_window(window: WindowId, change: impl FnOnce(&TrackedWindow)) {
@@ -305,8 +316,12 @@ impl Drop for FrameGuard {
 
 /// Which window, and which cache entry of it, a tracker reports.
 /// It takes 3 bytes, which fit in the padding of a tracker.
-/// The window id is the key of its [`TrackedWindow`] in [`WINDOWS`].
+/// The window id is the key of its [`TrackedWindow`] in [`WINDOWS`], up to [`SHARED_WINDOW`].
 type CacheKey = SplitPrecisionNumberPair<3>;
+
+/// The window id that stands for itself and all the larger ones in a [`CacheKey`],
+/// because these don't fit. A change in one of these windows makes them all walk all items.
+const SHARED_WINDOW: WindowId = CacheKey::MAX_LEFT;
 
 /// Puts the item of a cache entry on the changed list when its tracker goes dirty.
 /// The largest entry index of a window stands for all entries that don't fit,
@@ -316,8 +331,8 @@ struct ChangeHandler(CacheKey);
 impl PropertyDirtyHandler for ChangeHandler {
     fn notify(self: Pin<&Self>) {
         let (window, index) = self.0.split();
-        notify_window(window, |window_state| {
-            if Some(index) == CacheKey::max_right(window) {
+        notify_windows(window, |window_state| {
+            if index == max_index(window) {
                 window_state.needs_full_walk.set(true);
             } else {
                 window_state.changed.borrow_mut().push(index);
@@ -333,7 +348,7 @@ struct StructureHandler(CacheKey);
 
 impl PropertyDirtyHandler for StructureHandler {
     fn notify(self: Pin<&Self>) {
-        notify_window(self.0.left(), |window| window.needs_full_walk.set(true));
+        notify_windows(self.0.left(), |window| window.needs_full_walk.set(true));
     }
 }
 
@@ -375,6 +390,27 @@ fn propagate_may_overflow(
     }
 }
 
+/// Visits the descendants of `item`, which the walk over all items skips.
+/// This updates their `sibling_index`.
+/// It also registers the `for` and `if` below as dependencies,
+/// so skipping them doesn't hide a change of the structure.
+fn visit_skipped_descendants(cache: &mut PartialRendererCache, item: &ItemRc) {
+    crate::item_tree::visit_items(
+        item.item_tree(),
+        crate::item_tree::TraversalOrder::BackToFront,
+        |_, descendant, _, next_sibling_index: &Cell<u16>| {
+            if let Some(entry) = descendant.cached_rendering_data_offset().get_entry(cache) {
+                let sibling_index = next_sibling_index.get();
+                *entry.data.sibling_index() = sibling_index;
+                next_sibling_index.set(sibling_index.saturating_add(1));
+            }
+            ItemVisitorResult::Continue(Cell::new(0))
+        },
+        Cell::new(0),
+        Some(item.index()),
+    );
+}
+
 // The key fits in the padding of a tracker, so that the handlers don't make it any bigger.
 const _: () = assert!(
     core::mem::size_of::<ChangeTracker>() == core::mem::size_of::<PropertyTracker<false, ()>>()
@@ -382,16 +418,22 @@ const _: () = assert!(
             == core::mem::size_of::<PropertyTracker<false, ()>>()
 );
 
+/// The cache entry index that stands for all the entries of `window` that don't fit in a
+/// [`CacheKey`]. These entries never get on the changed list.
+fn max_index(window: WindowId) -> u32 {
+    CacheKey::max_right(window.min(SHARED_WINDOW)).expect("the shared window fits")
+}
+
 /// A tracker that reports the cache entry `index` of `window`.
 fn new_change_tracker(window: WindowId, index: usize) -> Pin<Box<ChangeTracker>> {
-    let max_index = CacheKey::max_right(window).expect("checked when the window is created");
+    let max_index = max_index(window);
     let index = match u32::try_from(index) {
         Ok(index) if index < max_index => index,
         _ => {
             crate::thread_local! { static WARNED: Cell<bool> = const { Cell::new(false) } }
             if !WARNED.with(|warned| warned.replace(true)) {
-                const MESSAGE: &str = "Slint: more items than the partial renderer can track \
-                    one by one, a change to one of them makes the next frame walk all items";
+                const MESSAGE: &str = "Slint: more windows or items than the partial renderer can \
+                    track one by one, a change to one of them makes the next frame walk all items";
                 // Core has no warning level without the `log` crate.
                 #[cfg(feature = "log")]
                 log::warn!("{MESSAGE}");
@@ -401,12 +443,14 @@ fn new_change_tracker(window: WindowId, index: usize) -> Pin<Box<ChangeTracker>>
             max_index
         }
     };
-    let key = CacheKey::new(window, index).expect("the index is at most the maximum");
+    let key =
+        CacheKey::new(window.min(SHARED_WINDOW), index).expect("the index is at most the maximum");
     Box::pin(ChangeTracker::new_with_dirty_handler(ChangeHandler(key)))
 }
 
 fn new_structure_tracker(window: WindowId) -> Pin<Box<StructureTracker>> {
-    let key = CacheKey::new(window, 0).expect("every window has an entry index 0");
+    let key =
+        CacheKey::new(window.min(SHARED_WINDOW), 0).expect("every window has an entry index 0");
     Box::pin(StructureTracker::new_with_dirty_handler(StructureHandler(key)))
 }
 
@@ -447,12 +491,7 @@ impl Default for PartialRendererCache {
             generation: 1,
             window: WINDOWS.with(|windows| {
                 let mut windows = windows.borrow_mut();
-                let window = WindowId::try_from(windows.vacant_key())
-                    .ok()
-                    .filter(|&window| CacheKey::max_right(window).is_some())
-                    .expect("too many partial renderers");
-                windows.insert(TrackedWindow::default());
-                window
+                windows.insert(TrackedWindow::default()) as WindowId
             }),
             tree_screen_rects: Default::default(),
         }
@@ -955,10 +994,7 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
                                 &new_state.clipped,
                             );
                             if new_state.clipped.is_empty() {
-                                // Visiting registers the `for` and `if` below as dependencies,
-                                // so skipping the children doesn't hide a change of the structure.
-                                item_rc
-                                    .visit_descendants(false, |_| ControlFlow::<()>::Continue(()));
+                                visit_skipped_descendants(&mut cache, &item_rc);
                                 return ItemVisitorResult::SkipChildren;
                             }
                             ItemVisitorResult::Continue(new_state)
@@ -988,7 +1024,7 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
 
                         self.dirty_region.add_rect(new_screen_rect);
                         if new_state.clipped.is_empty() {
-                            item_rc.visit_descendants(false, |_| ControlFlow::<()>::Continue(()));
+                            visit_skipped_descendants(&mut cache, &item_rc);
                             ItemVisitorResult::SkipChildren
                         } else {
                             ItemVisitorResult::Continue(new_state)
@@ -1039,19 +1075,19 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
         (tracker, geometry)
     }
 
-    /// Marks the old and the new region of each changed item and its descendants as dirty,
+    /// Marks the old and the new region of each item in `changed` and its descendants as dirty,
     /// without visiting the other items.
     /// Returns false when an item can't be placed on screen, and all items must be walked.
     // TODO: Drop "greedy" from the name once the full walk is gone.
     fn compute_dirty_regions_greedy(
         &mut self,
+        changed: &[u32],
         components: &[(ItemTreeWeak, LogicalPoint)],
         size: LogicalSize,
     ) -> bool {
         let window = self.cache.borrow().window;
-        let items = with_window(window, |window| window.changed.take()).unwrap_or_default();
         let screen = LogicalRect::from_size(size);
-        for index in items {
+        for &index in changed {
             let Some(item_rc) = self.cache.borrow().item_at(index as usize) else { continue };
             let Some((transform, clip)) =
                 self.parent_transform_and_clip(&item_rc, components, screen)
@@ -1124,27 +1160,23 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
         true
     }
 
-    /// Re-evaluates the `items` whose geometry tracker is still dirty after the full walk,
-    /// which are the changed items that it skipped.
+    /// Re-evaluates those of the `items`, given by cache entry index, whose geometry tracker is
+    /// still dirty after the full walk, which are the changed items that it skipped.
     /// A tracker that went dirty doesn't notify again until it is evaluated, and the walk
     /// evaluates only the items it visits, so a skipped item would keep an old geometry.
     /// Nothing is painted for a skipped item, so this adds nothing to the dirty region.
-    fn rearm_dirty_changed_items(&self, window: WindowId, items: &[u32]) {
-        for &index in items {
+    fn rearm_dirty_changed_items(&self, window: WindowId, items: impl Iterator<Item = usize>) {
+        for index in items {
             let mut cache = self.cache.borrow_mut();
-            let is_dirty = cache.get_mut(index as usize).is_some_and(|entry| {
+            let is_dirty = cache.get_mut(index).is_some_and(|entry| {
                 entry.geometry_tracker.as_ref().is_some_and(|tracker| tracker.is_dirty())
             });
-            let item_rc = if is_dirty { cache.item_at(index as usize) } else { None };
+            let item_rc = if is_dirty { cache.item_at(index) } else { None };
             if let Some(item_rc) = item_rc
-                && let Some(entry) = cache.get_mut(index as usize)
+                && let Some(entry) = cache.get_mut(index)
             {
-                let (tracker, geometry) = self.evaluate_geometry(
-                    window,
-                    &item_rc,
-                    index as usize,
-                    *entry.data.sibling_index(),
-                );
+                let (tracker, geometry) =
+                    self.evaluate_geometry(window, &item_rc, index, *entry.data.sibling_index());
                 entry.geometry_tracker = Some(tracker);
                 entry.data = geometry;
             }
@@ -1510,8 +1542,9 @@ impl PartialRenderingState {
             has_backdrop_blur: false,
         };
         let window = self.partial_cache.borrow().window;
-        let needs_full_walk =
-            with_window(window, |window| window.needs_full_walk.get()).unwrap_or(true);
+        let (needs_full_walk, mut changed) =
+            with_window(window, |window| (window.needs_full_walk.get(), window.changed.take()))
+                .unwrap_or((true, Default::default()));
         if !(!needs_full_walk
             && self.last_full_walk.borrow().as_ref().is_some_and(|last| {
                 !last.has_backdrop_blur
@@ -1521,16 +1554,15 @@ impl PartialRenderingState {
             })
             // The greedy path: only the changed items are visited.
             // Returns `false` if it failed and the full walk must run.
-            && partial_renderer.compute_dirty_regions_greedy(components, logical_window_size))
+            && partial_renderer.compute_dirty_regions_greedy(&changed, components, logical_window_size))
         {
             // TODO: Once the greedy path covers all cases, rename this to `legacy_fallback`
             // and remove it.
             // Changes made while walking stay for the next frame.
-            let changed_before_walk = with_window(window, |window| {
+            with_window(window, |window| {
                 window.needs_full_walk.set(false);
-                window.changed.take()
-            })
-            .unwrap_or_default();
+                changed.append(&mut window.changed.borrow_mut());
+            });
             let structure_tracker = new_structure_tracker(window);
             structure_tracker.as_ref().evaluate_as_dependency_root(|| {
                 for (component, origin) in components {
@@ -1543,7 +1575,14 @@ impl PartialRenderingState {
                     }
                 }
             });
-            partial_renderer.rearm_dirty_changed_items(window, &changed_before_walk);
+            let unlisted = {
+                let cache = self.partial_cache.borrow();
+                max_index(window) as usize..cache.slab.capacity()
+            };
+            partial_renderer.rearm_dirty_changed_items(
+                window,
+                changed.iter().map(|&index| index as usize).chain(unlisted),
+            );
             self.structure_tracker.replace(Some(structure_tracker));
             self.last_full_walk.replace(Some(FullWalkKey {
                 has_backdrop_blur: !partial_renderer.backdrop_blurs.is_empty(),
@@ -1594,6 +1633,12 @@ impl PartialRenderingState {
         let mut cache = self.partial_cache.borrow_mut();
 
         let tree_key = vtable::VRef::as_ptr(component).as_ptr() as usize;
+        let last_walk = self.last_full_walk.borrow();
+        if last_walk.as_ref().is_some_and(|w| w.components.iter().any(|(key, _)| *key == tree_key))
+        {
+            // A new component can get the same address, and would then look like this one.
+            with_window(cache.window, |window| window.needs_full_walk.set(true));
+        }
         if let Some(rect) = cache.tree_screen_rects.remove(&tree_key) {
             self.force_dirty.borrow_mut().add_rect(rect);
         }
@@ -1666,6 +1711,22 @@ fn tracker_of_an_entry_that_does_not_fit_requests_a_full_walk() {
     );
     assert_eq!(changed_by_tracker_for_entry(max_index), (alloc::vec![], true));
     assert_eq!(changed_by_tracker_for_entry(usize::MAX), (alloc::vec![], true));
+}
+
+#[test]
+/// A tracker can't tell the windows from `SHARED_WINDOW` on apart, so it reports all of them.
+fn trackers_of_windows_that_do_not_fit_request_a_full_walk() {
+    use crate::properties::Property;
+    let caches: alloc::vec::Vec<_> =
+        (0..SHARED_WINDOW + 3).map(|_| PartialRendererCache::default()).collect();
+    let property = Box::pin(Property::new(0));
+    let tracker = new_change_tracker(caches.last().unwrap().window, 0);
+    tracker.as_ref().evaluate_as_dependency_root(|| property.as_ref().get());
+    property.as_ref().set(1);
+    for cache in &caches {
+        let needs_full_walk = with_window(cache.window, |window| window.needs_full_walk.get());
+        assert_eq!(needs_full_walk, Some(cache.window >= SHARED_WINDOW));
+    }
 }
 
 #[test]
