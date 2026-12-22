@@ -96,12 +96,15 @@ impl CachedRenderingData {
 /// When it is set, a descendant may reach outside, or it isn't known.
 /// It is a `bool` in each variant for the same reason as `sibling_index`.
 ///
-/// **TODO:** `subtree_may_overflow` is in the wrong place. It isn't geometry, and every
-/// place that replaces the geometry has to carry it over. It belongs in
+/// `subtree_has_uncached` is set when a descendant has no cache entry, because a clip hid it from
+/// every walk, and moving or resizing the item can reveal it.
+///
+/// **TODO:** The `subtree_*` bits are in the wrong place. They aren't geometry, and every
+/// place that replaces the geometry has to carry them over. They belong in
 /// `PartialRenderingCachedData`.
-/// It stays here because this enum's padding is free, while a new field in
+/// They stay here because this enum's padding is free, while a new field in
 /// `PartialRenderingCachedData` has no spare bytes to use and grows every cache entry.
-/// Move it once `PartialRenderingCachedData` can reuse the unused bytes of this enum.
+/// Move them once `PartialRenderingCachedData` can reuse the unused bytes of this enum.
 #[derive(Clone)]
 pub enum CachedItemBoundingBoxAndTransform {
     /// A regular item with a translation
@@ -112,6 +115,7 @@ pub enum CachedItemBoundingBoxAndTransform {
         offset: LogicalVector,
         sibling_index: u16,
         subtree_may_overflow: bool,
+        subtree_has_uncached: bool,
     },
     /// An item such as Rotate that defines an additional transformation
     ItemWithTransform {
@@ -121,6 +125,7 @@ pub enum CachedItemBoundingBoxAndTransform {
         transform: Box<ItemTransform>,
         sibling_index: u16,
         subtree_may_overflow: bool,
+        subtree_has_uncached: bool,
     },
     /// A clip item.
     ClipItem {
@@ -128,6 +133,7 @@ pub enum CachedItemBoundingBoxAndTransform {
         geometry: LogicalRect,
         sibling_index: u16,
         subtree_may_overflow: bool,
+        subtree_has_uncached: bool,
     },
 }
 
@@ -174,6 +180,30 @@ impl CachedItemBoundingBoxAndTransform {
         }
     }
 
+    fn subtree_has_uncached_mut(&mut self) -> &mut bool {
+        match self {
+            CachedItemBoundingBoxAndTransform::RegularItem { subtree_has_uncached, .. }
+            | CachedItemBoundingBoxAndTransform::ItemWithTransform {
+                subtree_has_uncached, ..
+            }
+            | CachedItemBoundingBoxAndTransform::ClipItem { subtree_has_uncached, .. } => {
+                subtree_has_uncached
+            }
+        }
+    }
+
+    fn subtree_has_uncached(&self) -> bool {
+        match self {
+            CachedItemBoundingBoxAndTransform::RegularItem { subtree_has_uncached, .. }
+            | CachedItemBoundingBoxAndTransform::ItemWithTransform {
+                subtree_has_uncached, ..
+            }
+            | CachedItemBoundingBoxAndTransform::ClipItem { subtree_has_uncached, .. } => {
+                *subtree_has_uncached
+            }
+        }
+    }
+
     fn subtree_may_overflow(&self) -> bool {
         match self {
             CachedItemBoundingBoxAndTransform::RegularItem { subtree_may_overflow, .. }
@@ -211,7 +241,12 @@ impl CachedItemBoundingBoxAndTransform {
         let geometry = item_rc.geometry();
 
         if item_rc.borrow().as_ref().clips_children() {
-            return Self::ClipItem { geometry, sibling_index, subtree_may_overflow: false };
+            return Self::ClipItem {
+                geometry,
+                sibling_index,
+                subtree_may_overflow: false,
+                subtree_has_uncached: false,
+            };
         }
 
         // Evaluate the bounding rect untracked, as properties that affect the bounding rect are already tracked
@@ -232,6 +267,7 @@ impl CachedItemBoundingBoxAndTransform {
                     .into(),
                 sibling_index,
                 subtree_may_overflow: false,
+                subtree_has_uncached: false,
             }
         } else {
             Self::RegularItem {
@@ -239,6 +275,7 @@ impl CachedItemBoundingBoxAndTransform {
                 offset: geometry.origin.to_vector(),
                 sibling_index,
                 subtree_may_overflow: false,
+                subtree_has_uncached: false,
             }
         }
     }
@@ -393,19 +430,51 @@ fn propagate_may_overflow(
     }
 }
 
+/// Marks the ancestors of `item` as `subtree_has_uncached`.
+/// An empty clip ends the walk: moving its ancestors doesn't reveal what it hides.
+///
+/// Up to the nearest clip, they're also marked as `subtree_may_overflow`,
+/// because the size of an item without a cache entry isn't known.
+fn propagate_has_uncached(cache: &mut PartialRendererCache, item: &ItemRc) {
+    let mut inside_clip = false;
+    let mut current = item.parent_item(ParentItemTraversalMode::StopAtPopups);
+    while let Some(item) = current {
+        let Some(entry) = item.borrow().cached_rendering_data_offset().get_entry(cache) else {
+            return;
+        };
+        let was_marked = core::mem::replace(entry.data.subtree_has_uncached_mut(), true);
+        if matches!(entry.data, CachedItemBoundingBoxAndTransform::ClipItem { .. }) {
+            inside_clip = true;
+            if entry.data.bounding_rect().is_empty() {
+                return;
+            }
+        }
+        if !inside_clip {
+            *entry.data.subtree_may_overflow_mut() = true;
+        } else if was_marked {
+            return;
+        }
+        current = item.parent_item(ParentItemTraversalMode::StopAtPopups);
+    }
+}
+
 /// Visits the descendants of `item`, which the walk over all items skips.
-/// This updates their `sibling_index`.
+/// This updates their `subtree_has_uncached` bits and their `sibling_index`.
 /// It also registers the `for` and `if` below as dependencies,
 /// so skipping them doesn't hide a change of the structure.
 fn visit_skipped_descendants(cache: &mut PartialRendererCache, item: &ItemRc) {
     crate::item_tree::visit_items(
         item.item_tree(),
         crate::item_tree::TraversalOrder::BackToFront,
-        |_, descendant, _, next_sibling_index: &Cell<u16>| {
-            if let Some(entry) = descendant.cached_rendering_data_offset().get_entry(cache) {
-                let sibling_index = next_sibling_index.get();
-                *entry.data.sibling_index() = sibling_index;
-                next_sibling_index.set(sibling_index.saturating_add(1));
+        |tree, descendant, index, next_sibling_index: &Cell<u16>| {
+            match descendant.cached_rendering_data_offset().get_entry(cache) {
+                Some(entry) => {
+                    *entry.data.subtree_has_uncached_mut() = false;
+                    let sibling_index = next_sibling_index.get();
+                    *entry.data.sibling_index() = sibling_index;
+                    next_sibling_index.set(sibling_index.saturating_add(1));
+                }
+                None => propagate_has_uncached(cache, &ItemRc::new(tree.clone(), index)),
             }
             ItemVisitorResult::Continue(Cell::new(0))
         },
@@ -414,11 +483,11 @@ fn visit_skipped_descendants(cache: &mut PartialRendererCache, item: &ItemRc) {
     );
 }
 
-/// Sets the `subtree_may_overflow` bit of `new`, which replaces `old` as the cached geometry
-/// of `item`.
-/// The bit stays as it was, unless the geometry changes:
-/// the descendants may then reach outside the item and its ancestors.
-fn carry_over_may_overflow(
+/// Sets the `subtree_*` bits of `new`, which replaces `old` as the cached geometry of `item`.
+/// The bits stay as they were, unless the geometry changes:
+/// the descendants may then reach outside the item and its ancestors,
+/// and a clip that was empty may not hide them anymore.
+fn carry_over_subtree_bits(
     cache: &mut PartialRendererCache,
     item: &ItemRc,
     old: &CachedItemBoundingBoxAndTransform,
@@ -426,8 +495,12 @@ fn carry_over_may_overflow(
 ) {
     let geometry_changed = !old.same_geometry(new);
     *new.subtree_may_overflow_mut() = old.subtree_may_overflow() || geometry_changed;
+    *new.subtree_has_uncached_mut() = old.subtree_has_uncached();
     if geometry_changed {
         propagate_may_overflow(cache, item, *new.bounding_rect(), false);
+        if new.subtree_has_uncached() {
+            propagate_has_uncached(cache, item);
+        }
     }
 }
 
@@ -968,6 +1041,7 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
                         ..
                     }) => {
                         *cached_geometry_tracker = Some(geometry_tracker);
+                        *cached_geom.subtree_has_uncached_mut() = false;
                         let rendering_dirty =
                             painting_tracker.as_ref().is_some_and(|tr| tr.is_dirty());
 
@@ -1185,7 +1259,7 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
             // An item that starts or stops clipping changes what its descendants show.
             let kind_changed =
                 core::mem::discriminant(&old_geom) != core::mem::discriminant(&new_geom);
-            carry_over_may_overflow(
+            carry_over_subtree_bits(
                 &mut self.cache.borrow_mut(),
                 &item_rc,
                 &old_geom,
@@ -1215,6 +1289,19 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
                     )
                 {
                     return false;
+                }
+                // Resizing a clip moves nothing, but it can reveal descendants without a cache entry.
+                if !affects_children
+                    && matches!(new_geom, CachedItemBoundingBoxAndTransform::ClipItem { .. })
+                    && new_geom.subtree_has_uncached()
+                {
+                    let clip = clipped_item_dirty_region(&new_geom, (transform, None), &clip);
+                    let transform = new_geom.transform().then(&transform);
+                    if !clip.is_empty()
+                        && !self.mark_descendants(&item_rc, &transform, &transform, &clip)
+                    {
+                        return false;
+                    }
                 }
             }
             let mut cache = self.cache.borrow_mut();
@@ -1249,7 +1336,7 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
                     self.evaluate_geometry(window, &item_rc, index, *entry.data.sibling_index());
                 entry.geometry_tracker = Some(tracker);
                 let old_geometry = entry.data.clone();
-                carry_over_may_overflow(&mut cache, &item_rc, &old_geometry, &mut geometry);
+                carry_over_subtree_bits(&mut cache, &item_rc, &old_geometry, &mut geometry);
                 if let Some(entry) = cache.get_mut(index) {
                     entry.data = geometry;
                 }
@@ -1285,7 +1372,10 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
                 if new_transform != old_transform {
                     self.mark_dirty_rect(geometry.bounding_rect(), new_transform, &clip);
                 }
-                if !geometry.subtree_may_overflow() {
+                let reveals_uncached = geometry.subtree_has_uncached()
+                    && clipped_screen_rect(geometry.bounding_rect(), &new_transform, &clip)
+                        .is_some();
+                if !geometry.subtree_may_overflow() && !reveals_uncached {
                     return ItemVisitorResult::SkipChildren;
                 }
                 let child_clip = clipped_item_dirty_region(
