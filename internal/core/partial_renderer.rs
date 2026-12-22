@@ -414,6 +414,23 @@ fn visit_skipped_descendants(cache: &mut PartialRendererCache, item: &ItemRc) {
     );
 }
 
+/// Sets the `subtree_may_overflow` bit of `new`, which replaces `old` as the cached geometry
+/// of `item`.
+/// The bit stays as it was, unless the geometry changes:
+/// the descendants may then reach outside the item and its ancestors.
+fn carry_over_may_overflow(
+    cache: &mut PartialRendererCache,
+    item: &ItemRc,
+    old: &CachedItemBoundingBoxAndTransform,
+    new: &mut CachedItemBoundingBoxAndTransform,
+) {
+    let geometry_changed = !old.same_geometry(new);
+    *new.subtree_may_overflow_mut() = old.subtree_may_overflow() || geometry_changed;
+    if geometry_changed {
+        propagate_may_overflow(cache, item, *new.bounding_rect(), false);
+    }
+}
+
 // The key fits in the padding of a tracker, so that the handlers don't make it any bigger.
 const _: () = assert!(
     core::mem::size_of::<ChangeTracker>() == core::mem::size_of::<PropertyTracker<false, ()>>()
@@ -1168,14 +1185,12 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
             // An item that starts or stops clipping changes what its descendants show.
             let kind_changed =
                 core::mem::discriminant(&old_geom) != core::mem::discriminant(&new_geom);
-            // The bit stays as it was, unless the geometry changes:
-            // the descendants may then reach outside the item and its ancestors.
-            *new_geom.subtree_may_overflow_mut() =
-                old_geom.subtree_may_overflow() || geometry_changed;
-            if geometry_changed {
-                let rect = *new_geom.bounding_rect();
-                propagate_may_overflow(&mut self.cache.borrow_mut(), &item_rc, rect, false);
-            }
+            carry_over_may_overflow(
+                &mut self.cache.borrow_mut(),
+                &item_rc,
+                &old_geom,
+                &mut new_geom,
+            );
             if geometry_changed || rendering_dirty {
                 self.mark_dirty_rect(new_geom.bounding_rect(), transform, &clip);
                 if geometry_changed {
@@ -1230,10 +1245,14 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
             if let Some(item_rc) = item_rc
                 && let Some(entry) = cache.get_mut(index)
             {
-                let (tracker, geometry) =
+                let (tracker, mut geometry) =
                     self.evaluate_geometry(window, &item_rc, index, *entry.data.sibling_index());
                 entry.geometry_tracker = Some(tracker);
-                entry.data = geometry;
+                let old_geometry = entry.data.clone();
+                carry_over_may_overflow(&mut cache, &item_rc, &old_geometry, &mut geometry);
+                if let Some(entry) = cache.get_mut(index) {
+                    entry.data = geometry;
+                }
             }
         }
     }
