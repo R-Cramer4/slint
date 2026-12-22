@@ -269,11 +269,10 @@ pub fn render_item_children(
         |component: &ItemTreeRc, index: u32, item: Pin<ItemRef>| -> VisitChildrenResult {
             let item_rc = ItemRc::new(component.clone(), index);
 
-            let (do_draw, item_origin, item_size) = {
-                if renderer.skip_subtree(&item_rc) {
-                    return VisitChildrenResult::CONTINUE;
-                }
+            let Some((do_draw, item_origin, item_size)) =
                 renderer.filter_item(&item_rc, window_adapter)
+            else {
+                return VisitChildrenResult::CONTINUE;
             };
 
             renderer.save_state();
@@ -864,13 +863,8 @@ pub trait ItemRenderer {
 
     fn draw_image_direct(&mut self, image: crate::graphics::Image);
 
-    /// Returns `true` if neither the item nor its descendants need to be rendered.
-    fn skip_subtree(&mut self, _item: &ItemRc) -> bool {
-        false
-    }
-
     /// This is called before it is being rendered (before the draw_* function).
-    /// Returns
+    /// Returns `None` if neither the item nor its descendants need to be rendered, otherwise
     ///  - if the item needs to be drawn (false means it is clipped or doesn't need to be drawn)
     ///  - the origin of the item
     ///  - the size of the item, or None if it doesn't need to be drawn and the size wasn't computed
@@ -878,18 +872,18 @@ pub trait ItemRenderer {
         &mut self,
         item: &ItemRc,
         window_adapter: &WindowAdapterRc,
-    ) -> (bool, LogicalPoint, Option<LogicalSize>) {
+    ) -> Option<(bool, LogicalPoint, Option<LogicalSize>)> {
         let item_geometry = item.geometry();
         // Query bounding rect untracked, as properties that affect the bounding rect are already tracked
         // when rendering the item.
         let bounding_rect = crate::properties::evaluate_no_tracking(|| {
             item.bounding_rect(&item_geometry, window_adapter)
         });
-        (
+        Some((
             self.get_current_clip().intersects(&bounding_rect),
             item_geometry.origin,
             Some(item_geometry.size),
-        )
+        ))
     }
 
     fn window(&self) -> &crate::window::WindowInner;
