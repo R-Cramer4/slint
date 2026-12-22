@@ -272,7 +272,7 @@ impl PropertyDirtyHandler for ChangeHandler {
     fn notify(self: Pin<&Self>) {
         let (window, index) = self.0.split();
         notify_window(window, |window_state| {
-            if Some(index) == CacheKey::max_right(window) {
+            if index == max_index(window) {
                 window_state.needs_full_walk.set(true);
             } else {
                 window_state.changed.borrow_mut().push(index);
@@ -302,9 +302,15 @@ const _: () = assert!(
             == core::mem::size_of::<PropertyTracker<false, ()>>()
 );
 
+/// The cache entry index that stands for all the entries of `window` that don't fit in a
+/// [`CacheKey`]. These entries never get on the changed list.
+fn max_index(window: WindowId) -> u32 {
+    CacheKey::max_right(window).expect("checked when the window is created")
+}
+
 /// A tracker that reports the cache entry `index` of `window`.
 fn new_change_tracker(window: WindowId, index: usize) -> Pin<Box<ChangeTracker>> {
-    let max_index = CacheKey::max_right(window).expect("checked when the window is created");
+    let max_index = max_index(window);
     let index = match u32::try_from(index) {
         Ok(index) if index < max_index => index,
         _ => {
@@ -1023,27 +1029,23 @@ impl<'a, T: ItemRenderer + ItemRendererFeatures> PartialRenderer<'a, T> {
         true
     }
 
-    /// Re-evaluates the `items` whose geometry tracker is still dirty after the full walk,
-    /// which are the changed items that it skipped.
+    /// Re-evaluates those of the `items`, given by cache entry index, whose geometry tracker is
+    /// still dirty after the full walk, which are the changed items that it skipped.
     /// A tracker that went dirty doesn't notify again until it is evaluated, and the walk
     /// evaluates only the items it visits, so a skipped item would keep an old geometry.
     /// Nothing is painted for a skipped item, so this adds nothing to the dirty region.
-    fn rearm_dirty_changed_items(&self, window: WindowId, items: &[u32]) {
-        for &index in items {
+    fn rearm_dirty_changed_items(&self, window: WindowId, items: impl Iterator<Item = usize>) {
+        for index in items {
             let mut cache = self.cache.borrow_mut();
-            let is_dirty = cache.get_mut(index as usize).is_some_and(|entry| {
+            let is_dirty = cache.get_mut(index).is_some_and(|entry| {
                 entry.geometry_tracker.as_ref().is_some_and(|tracker| tracker.is_dirty())
             });
-            let item_rc = if is_dirty { cache.item_at(index as usize) } else { None };
+            let item_rc = if is_dirty { cache.item_at(index) } else { None };
             if let Some(item_rc) = item_rc
-                && let Some(entry) = cache.get_mut(index as usize)
+                && let Some(entry) = cache.get_mut(index)
             {
-                let (tracker, geometry) = self.evaluate_geometry(
-                    window,
-                    &item_rc,
-                    index as usize,
-                    *entry.data.sibling_index(),
-                );
+                let (tracker, geometry) =
+                    self.evaluate_geometry(window, &item_rc, index, *entry.data.sibling_index());
                 entry.geometry_tracker = Some(tracker);
                 entry.data = geometry;
             }
@@ -1439,7 +1441,14 @@ impl PartialRenderingState {
                     }
                 }
             });
-            partial_renderer.rearm_dirty_changed_items(window, &changed);
+            let unlisted = {
+                let cache = self.partial_cache.borrow();
+                max_index(window) as usize..cache.slab.capacity()
+            };
+            partial_renderer.rearm_dirty_changed_items(
+                window,
+                changed.iter().map(|&index| index as usize).chain(unlisted),
+            );
             self.structure_tracker.replace(Some(structure_tracker));
             self.last_full_walk.replace(Some(FullWalkKey {
                 has_backdrop_blur: !partial_renderer.backdrop_blurs.is_empty(),
