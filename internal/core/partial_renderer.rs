@@ -1478,21 +1478,11 @@ macro_rules! forward_rendering_call2 {
 }
 
 impl<T: ItemRenderer + ItemRendererFeatures> ItemRenderer for PartialRenderer<'_, T> {
-    fn skip_subtree(&mut self, item_rc: &ItemRc) -> bool {
-        item_rc
-            .borrow()
-            .cached_rendering_data_offset()
-            .get_entry(&mut self.cache.borrow_mut())
-            .filter(|e| !e.data.subtree_may_overflow())
-            .map(|e| *e.data.bounding_rect())
-            .is_some_and(|rect| !self.item_is_drawn(&rect))
-    }
-
     fn filter_item(
         &mut self,
         item_rc: &ItemRc,
         window_adapter: &Rc<dyn WindowAdapter>,
-    ) -> (bool, LogicalPoint, Option<LogicalSize>) {
+    ) -> Option<(bool, LogicalPoint, Option<LogicalSize>)> {
         let item = item_rc.borrow();
         let rendering_data = item.cached_rendering_data_offset();
 
@@ -1505,24 +1495,28 @@ impl<T: ItemRenderer + ItemRendererFeatures> ItemRenderer for PartialRenderer<'_
                     CachedItemBoundingBoxAndTransform::RegularItem { offset, .. } => Some(*offset),
                     _ => None,
                 };
-                (draw, offset)
+                (draw, offset, e.data.subtree_may_overflow())
             })
         };
 
+        if let Some((false, _, false)) = cached {
+            return None;
+        }
+
         // Items that are not drawn only need their origin; this skips e.g. shaping off-screen text.
-        if let Some((false, Some(offset))) = cached {
-            return (false, offset.to_point(), None);
+        if let Some((false, Some(offset), _)) = cached {
+            return Some((false, offset.to_point(), None));
         }
 
         // Query untracked, as the bounding rect calculation already registers a dependency on the geometry.
         let item_geometry = crate::properties::evaluate_no_tracking(|| item_rc.geometry());
-        let draw = cached.map(|(draw, _)| draw).unwrap_or_else(|| {
+        let draw = cached.map(|(draw, ..)| draw).unwrap_or_else(|| {
             // The item was created between the computation of the dirty region and the
             // actual rendering.
             self.item_is_drawn(&item_rc.bounding_rect(&item_geometry, window_adapter))
         });
 
-        (draw, item_geometry.origin, Some(item_geometry.size))
+        Some((draw, item_geometry.origin, Some(item_geometry.size)))
     }
 
     forward_rendering_call2!(fn draw_rectangle(dyn RenderRectangle));
